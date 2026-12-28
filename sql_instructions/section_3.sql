@@ -560,3 +560,147 @@ ORDER BY
     BRANCH_ID,
     GROUPING(QUARTER_NUMBER),
     QUARTER_NUMBER;
+
+------------------------------------------------------------------------
+-- 3.7 advanced analytical query for 2026 about branches performance
+------------------------------------------------------------------------
+	
+WITH quarterly_branch_2026 AS (
+    SELECT
+        SUBSTR(TRIM(B.ADDRESS), 1, INSTR(TRIM(B.ADDRESS) || ' ', ' ') - 1) AS BRANCH_REGION,
+        B.BRANCH_ID,
+        B.BRANCH_CODE,
+        DT.QUARTER_NUMBER,
+        SUM(FT.AMOUNT) AS QUARTERLY_TOTAL
+    FROM FACT_TRANSACTIONS FT
+    JOIN DIM_TIME DT
+        ON DT.TIME_KEY = FT.TIME_KEY
+    JOIN DIM_ACCOUNT DA
+        ON DA.ACCOUNT_KEY = FT.SENDER_ACCOUNT_KEY
+    JOIN BRANCH B
+        ON B.BRANCH_ID = DA.BRANCH_ID
+    WHERE DT.CALENDAR_YEAR = 2026
+    GROUP BY
+        SUBSTR(TRIM(B.ADDRESS), 1, INSTR(TRIM(B.ADDRESS) || ' ', ' ') - 1),
+        B.BRANCH_ID,
+        B.BRANCH_CODE,
+        DT.QUARTER_NUMBER
+),
+analyzed_branches AS (
+    SELECT
+        BRANCH_REGION,
+        BRANCH_ID,
+        BRANCH_CODE,
+        QUARTER_NUMBER,
+        QUARTERLY_TOTAL,
+        DENSE_RANK() OVER (
+            PARTITION BY BRANCH_REGION, QUARTER_NUMBER
+            ORDER BY QUARTERLY_TOTAL DESC
+        ) AS RANK_IN_REGION_QTR,
+        SUM(QUARTERLY_TOTAL) OVER (
+            PARTITION BY BRANCH_ID
+            ORDER BY QUARTER_NUMBER
+            ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+        ) AS YTD_TOTAL,
+        LAG(QUARTERLY_TOTAL) OVER (
+            PARTITION BY BRANCH_ID
+            ORDER BY QUARTER_NUMBER
+        ) AS PREV_QTR_TOTAL
+    FROM quarterly_branch_2026
+)
+SELECT
+    BRANCH_REGION,
+    BRANCH_CODE,
+    'Q' || QUARTER_NUMBER AS QUARTER,
+    QUARTERLY_TOTAL,
+    RANK_IN_REGION_QTR,
+    YTD_TOTAL,
+    PREV_QTR_TOTAL,
+    (QUARTERLY_TOTAL - PREV_QTR_TOTAL) AS QOQ_DIFF,
+    ROUND(
+        (QUARTERLY_TOTAL - PREV_QTR_TOTAL) * 100.0 / NULLIF(PREV_QTR_TOTAL, 0),
+        2
+    ) AS QOQ_GROWTH_PCT
+FROM analyzed_branches
+ORDER BY
+    BRANCH_REGION,
+    QUARTER_NUMBER,
+    RANK_IN_REGION_QTR,
+    BRANCH_CODE;
+	
+------------------------------------------------------------------------
+-- 3.8 data minning
+------------------------------------------------------------------------
+-- 3.8.1 a query to get the sample to be analyzed
+WITH customer_accounts AS (
+    SELECT
+        ca.CUSTOMER_ID,
+        a.ACCOUNT_ID,
+        a.ACCOUNT_TYPE,
+        SUM(a.BALANCE) AS TOTAL_BALANCE,
+        ROW_NUMBER() OVER (
+            PARTITION BY ca.CUSTOMER_ID
+            ORDER BY SUM(a.BALANCE) DESC, a.ACCOUNT_TYPE
+        ) AS rn
+    FROM CUSTOMER_ACCOUNT ca
+    JOIN ACCOUNT a
+        ON a.ACCOUNT_ID = ca.ACCOUNT_ID
+    GROUP BY ca.CUSTOMER_ID, a.ACCOUNT_ID, a.ACCOUNT_TYPE
+),
+credit_card_flags AS (
+    SELECT
+        CUSTOMER_ID,
+        CASE
+            WHEN COUNT(CASE WHEN UPPER(CARD_TYPE) = 'CREDIT' THEN 1 END) > 0
+            THEN 'Yes'
+            ELSE 'No'
+        END AS HAS_CREDIT_CARD
+    FROM CARD
+    GROUP BY CUSTOMER_ID
+),
+fact_loan_default_flags AS (
+    SELECT
+        ca.CUSTOMER_ID,
+        CASE
+            WHEN SUM(NVL(flp.LATE_FEE, 0)) > 0
+              OR COUNT(
+                     CASE
+                         WHEN flp.REMAINING_BALANCE > 0
+                          AND flp.PAYMENT_AMOUNT = 0
+                         THEN 1
+                     END
+                 ) > 0
+            THEN 'Yes'
+            ELSE 'No'
+        END AS LOAN_DEFAULT
+    FROM FACT_LOAN_PAYMENTS flp
+    JOIN DIM_ACCOUNT da
+        ON da.ACCOUNT_KEY = flp.ACCOUNT_KEY
+    JOIN CUSTOMER_ACCOUNT ca
+        ON ca.ACCOUNT_ID = da.ACCOUNT_ID
+    GROUP BY ca.CUSTOMER_ID
+)
+SELECT
+    CASE
+        WHEN c.DATE_OF_BIRTH IS NULL THEN 'Unknown'
+        WHEN FLOOR(MONTHS_BETWEEN(SYSDATE, c.DATE_OF_BIRTH) / 12) < 25 THEN 'Under_25'
+        WHEN FLOOR(MONTHS_BETWEEN(SYSDATE, c.DATE_OF_BIRTH) / 12) BETWEEN 25 AND 34 THEN '25_34'
+        WHEN FLOOR(MONTHS_BETWEEN(SYSDATE, c.DATE_OF_BIRTH) / 12) BETWEEN 35 AND 49 THEN '35_49'
+        ELSE '50_Plus'
+    END AS AGE_GROUP,
+    NVL(ca.ACCOUNT_TYPE, 'NONE') AS ACCOUNT_TYPE,
+    NVL(cc.HAS_CREDIT_CARD, 'No') AS HAS_CREDIT_CARD,
+    CASE
+        WHEN NVL(ca.TOTAL_BALANCE, 0) < 5000 THEN 'Low'
+        WHEN NVL(ca.TOTAL_BALANCE, 0) < 20000 THEN 'Medium'
+        ELSE 'High'
+    END AS INCOME_LEVEL,
+    NVL(fld.LOAN_DEFAULT, 'No') AS LOAN_DEFAULT
+FROM CUSTOMER c
+JOIN fact_loan_default_flags fld
+    ON fld.CUSTOMER_ID = c.CUSTOMER_ID
+LEFT JOIN customer_accounts ca
+    ON ca.CUSTOMER_ID = c.CUSTOMER_ID AND ca.rn = 1
+LEFT JOIN credit_card_flags cc
+    ON cc.CUSTOMER_ID = c.CUSTOMER_ID
+WHERE ROWNUM <= 500;
